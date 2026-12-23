@@ -349,6 +349,7 @@ def detect_manipulation(
     mask_threshold: float = 0.5,
     save_visualizations: bool = True,
     detector: Optional[TruForDetector] = None,
+    _raw_map_out: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Run image manipulation detection and localization on `image_path`.
 
@@ -414,6 +415,8 @@ def detect_manipulation(
     regions = []
 
     prob_map = raw.get("prob_map")
+    if _raw_map_out is not None and prob_map is not None:
+        _raw_map_out["prob_map"] = prob_map
     if save_visualizations and prob_map is not None:
         target_root = Path(output_dir) if output_dir is not None else DEFAULT_OUTPUTS_DIR
         safe_id = sanitize_identifier(analysis_id or loaded.path.stem or uuid.uuid4().hex[:12])
@@ -486,16 +489,20 @@ class ManipulationDetectorAdapter:
     def is_available(self) -> bool:
         return self.detector.is_available()
 
-    def predict(self, image_path: Union[str, Path], analysis_id: str) -> Dict[str, Any]:
-        """Return a contract-compliant dict ready to construct `app.schemas.models.ModelOutput`."""
+    def predict_with_maps(
+        self, image_path: Union[str, Path], analysis_id: str
+    ) -> Tuple[Dict[str, Any], Optional[np.ndarray]]:
+        """Run manipulation inference and also return the exact float32 aligned prob_map."""
+        raw_holder: Dict[str, Any] = {}
         res = detect_manipulation(
             image_path=image_path,
             output_dir=self.outputs_dir,
             analysis_id=analysis_id,
             threshold=self.threshold,
             detector=self.detector,
+            _raw_map_out=raw_holder,
         )
-        return {
+        payload = {
             "model_name": res["model_name"],
             "model_version": res["model_version"],
             "task": res["task"],
@@ -507,8 +514,15 @@ class ManipulationDetectorAdapter:
             "modification_regions": res.get("modification_regions", []),
             "mask_path": res["mask_path"],
             "heatmap_path": res["heatmap_path"],
+            "overlay_path": res.get("overlay_path"),
             "error": res["error"],
         }
+        return payload, raw_holder.get("prob_map")
+
+    def predict(self, image_path: Union[str, Path], analysis_id: str) -> Dict[str, Any]:
+        """Return a contract-compliant dict ready to construct `app.schemas.models.ModelOutput`."""
+        payload, _ = self.predict_with_maps(image_path=image_path, analysis_id=analysis_id)
+        return payload
 
 
 def main() -> None:

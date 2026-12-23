@@ -6,6 +6,7 @@ from typing import Any
 import zlib
 from PIL import ExifTags, Image
 from app.models.schemas import ForensicFinding, SeverityLevel
+from app.utils.image_validation import get_exif_orientation, oriented_size
 
 try:
     import c2pa as _c2pa  # type: ignore[import-not-found]
@@ -317,7 +318,9 @@ def extract_metadata(image_path: Path) -> tuple[dict[str, Any], list[ForensicFin
     findings: list[ForensicFinding] = []
     with Image.open(image_path) as img:
         fmt = (img.format or "UNKNOWN").upper()
-        width, height = img.size
+        raw_width, raw_height = img.size
+        orientation = get_exif_orientation(img)
+        width, height = oriented_size(raw_width, raw_height, orientation)
         color_mode = img.mode
         icc_profile = img.info.get("icc_profile")
         color_profile = f"ICC profile present ({len(icc_profile)} bytes)" if icc_profile else "No embedded ICC profile"
@@ -359,6 +362,7 @@ def extract_metadata(image_path: Path) -> tuple[dict[str, Any], list[ForensicFin
         "datetime": datetime_orig,
         "has_gps": has_gps,
         "exif_tags": exif_dict,
+        "exif_orientation": orientation,
         "c2pa": c2pa_info,
         "container_metadata": container_info,
     }

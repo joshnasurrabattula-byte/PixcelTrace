@@ -2,9 +2,12 @@ from pathlib import Path
 import sys
 from typing import Any, Optional
 from app.core.config import REPO_ROOT
+from app.core.logging import get_logger
 from app.core.security import resolve_safe_path
 from app.detectors.base import BaseDetector
 from app.models.schemas import ModelOutput
+
+logger = get_logger(__name__)
 
 
 def _ensure_repo_root() -> None:
@@ -108,6 +111,7 @@ class ManipulationDetector(BaseDetector):
         heatmap_rel: Optional[str],
         regions: list[dict[str, Any]],
         analysis_id: str,
+        raw_prob_map: Optional[Any] = None,
     ) -> Optional[str]:
         """Render multi-tier probability contours, peak hotspots, and legend strictly from real TruFor outputs."""
         if not mask_rel:
@@ -132,9 +136,16 @@ class ManipulationDetector(BaseDetector):
             if mask.shape[:2] != (h, w):
                 mask = cv2.resize(mask, (w, h), interpolation=cv2.INTER_NEAREST)
 
-            # Recover continuous [0, 1] probability map from the real TruFor JET heatmap when available.
+            # Prefer the exact float32 probability map from TruFor; only fall back to JET inversion
+            # if a legacy adapter did not return raw maps.
             prob_map = None
-            if heatmap_rel:
+            if raw_prob_map is not None:
+                arr = np.asarray(raw_prob_map, dtype=np.float32)
+                if arr.ndim == 2:
+                    if arr.shape[:2] != (h, w):
+                        arr = cv2.resize(arr, (w, h), interpolation=cv2.INTER_LINEAR)
+                    prob_map = np.clip(arr, 0.0, 1.0)
+            if prob_map is None and heatmap_rel:
                 hm_path = resolve_safe_path(self.outputs_dir, heatmap_rel)
                 if hm_path.is_file():
                     hm_bgr = cv2.imread(str(hm_path), cv2.IMREAD_COLOR)
@@ -273,7 +284,8 @@ class ManipulationDetector(BaseDetector):
             out_path.parent.mkdir(parents=True, exist_ok=True)
             cv2.imwrite(str(out_path), canvas)
             return out_rel
-        except Exception:
+        except Exception as exc:
+            logger.warning("Failed to render manipulation highlight for %s: %s", analysis_id, exc)
             return None
 
     def predict(self, image_path: Path, analysis_id: str) -> ModelOutput:
@@ -290,7 +302,12 @@ class ManipulationDetector(BaseDetector):
         adapter = self._get_member2_adapter()
         if adapter is not None and self.is_available():
             try:
-                raw = dict(adapter.predict(image_path=image_path, analysis_id=analysis_id))
+                raw_prob_map = None
+                if hasattr(adapter, "predict_with_maps"):
+                    payload, raw_prob_map = adapter.predict_with_maps(image_path=image_path, analysis_id=analysis_id)
+                    raw = dict(payload)
+                else:
+                    raw = dict(adapter.predict(image_path=image_path, analysis_id=analysis_id))
                 # TruFor returns P(manipulated) as `confidence`; convert to predicted-class confidence
                 # when `prediction == "authentic"` so EvidenceFusionEngine thresholds work accurately.
                 if raw.get("status") == "success" and raw.get("prediction") == "authentic" and raw.get("confidence") is not None:
@@ -298,10 +315,10 @@ class ManipulationDetector(BaseDetector):
                 raw["mask_path"] = self._to_relative_output(raw.get("mask_path"))
                 raw["heatmap_path"] = self._to_relative_output(raw.get("heatmap_path"))
                 overlay_rel = f"{analysis_id}/manipulation_overlay.png"
-                if raw.get("localization_available") and (self.outputs_dir / overlay_rel).is_file():
-                    raw["overlay_path"] = overlay_rel
-                elif raw.get("overlay_path"):
+                if raw.get("overlay_path"):
                     raw["overlay_path"] = self._to_relative_output(raw.get("overlay_path"))
+                elif raw.get("localization_available") and (self.outputs_dir / overlay_rel).is_file():
+                    raw["overlay_path"] = overlay_rel
                 if raw.get("localization_available"):
                     self._render_highlight_image(
                         image_path=image_path,
@@ -309,6 +326,7 @@ class ManipulationDetector(BaseDetector):
                         heatmap_rel=raw.get("heatmap_path"),
                         regions=raw.get("modification_regions") or [],
                         analysis_id=analysis_id,
+                        raw_prob_map=raw_prob_map,
                     )
                 return ModelOutput.model_validate(raw)
             except Exception as exc:

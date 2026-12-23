@@ -3,6 +3,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 from app.models.schemas import ForensicFinding, SeverityLevel
+from app.utils.image_validation import get_exif_orientation, orient_pil_image
 
 
 def analyze_ela(
@@ -20,6 +21,8 @@ def analyze_ela(
 
     with Image.open(image_path) as img:
         orig_fmt = (img.format or "UNKNOWN").upper()
+        orientation = get_exif_orientation(img)
+        # Analyze untouched stored pixels so the JPEG 8x8 grid is not disturbed.
         rgb = img.convert("RGB")
         buf = io.BytesIO()
         rgb.save(buf, format="JPEG", quality=quality)
@@ -35,9 +38,9 @@ def analyze_ela(
     max_err = float(diff.max())
     high_ratio = float((gray_diff > (mean_err + 3.0 * max(std_err, 1e-3))).mean())
 
-    # Amplify residual for human inspection and save PNG
+    # Amplify residual for human inspection, then rotate output map to display orientation.
     vis = np.clip(diff * scale, 0, 255).astype(np.uint8)
-    Image.fromarray(vis).save(ela_file, format="PNG")
+    orient_pil_image(Image.fromarray(vis), orientation).save(ela_file, format="PNG")
 
     if high_ratio > 0.03 and std_err > 4.0 and orig_fmt == "JPEG":
         severity = SeverityLevel.medium

@@ -3,6 +3,7 @@ from typing import Any
 import cv2
 import numpy as np
 from app.models.schemas import ForensicFinding, SeverityLevel
+from app.utils.image_validation import get_exif_orientation, orient_array, orient_bbox
 
 # Immerkaer (1996) 3x3 high-pass noise estimation kernel, scaled by 1/6 for unit white-noise gain.
 _IMMERKAER_KERNEL = np.array(
@@ -27,17 +28,17 @@ def _odd_window_size(h: int, w: int) -> int:
     return raw if raw % 2 == 1 else raw + 1
 
 
-def _write_gray_vis(path: Path, data: np.ndarray, scale_max: float) -> None:
+def _write_gray_vis(path: Path, data: np.ndarray, scale_max: float, orientation: int = 1) -> None:
     denom = max(float(scale_max), 1e-6)
     norm = np.clip((data / denom) * 255.0, 0.0, 255.0).astype(np.uint8)
-    cv2.imwrite(str(path), norm)
+    cv2.imwrite(str(path), orient_array(norm, orientation))
 
 
-def _write_color_vis(path: Path, data: np.ndarray, scale_max: float, colormap: int) -> None:
+def _write_color_vis(path: Path, data: np.ndarray, scale_max: float, colormap: int, orientation: int = 1) -> None:
     denom = max(float(scale_max), 1e-6)
     norm = np.clip((data / denom) * 255.0, 0.0, 255.0).astype(np.uint8)
     colored = cv2.applyColorMap(norm, colormap)
-    cv2.imwrite(str(path), colored)
+    cv2.imwrite(str(path), orient_array(colored, orientation))
 
 
 def _fft_high_freq_ratio(patch: np.ndarray) -> tuple[float, np.ndarray]:
@@ -133,7 +134,9 @@ def analyze_noise(image_path: Path, analysis_id: str, outputs_dir: Path) -> Fore
     inconsistency_rel = f"{analysis_id}/noise_inconsistency_map.png"
     frequency_rel = f"{analysis_id}/frequency_analysis.png"
 
-    bgr = cv2.imread(str(image_path), cv2.IMREAD_COLOR)
+    orientation = get_exif_orientation(image_path)
+    # Decode stored pixels without auto-rotation so the JPEG 8x8 grid is not disturbed.
+    bgr = cv2.imread(str(image_path), cv2.IMREAD_COLOR | cv2.IMREAD_IGNORE_ORIENTATION)
     if bgr is None:
         raise ValueError("OpenCV failed to decode image for noise analysis.")
 
@@ -141,14 +144,14 @@ def analyze_noise(image_path: Path, analysis_id: str, outputs_dir: Path) -> Fore
     gray = gray_u8.astype(np.float32)
     h, w = gray.shape
 
-    # 1. High-frequency noise residual extraction (original HxW preserved)
+    # 1. High-frequency noise residual extraction (stored HxW, then oriented for display)
     residual = cv2.filter2D(gray, cv2.CV_32F, _IMMERKAER_KERNEL, borderType=cv2.BORDER_REFLECT_101)
     abs_residual = np.abs(residual)
 
     # Visualization normalized separately from raw measurements; floor avoids blowing up flat images.
     res_vis_scale = max(float(np.percentile(abs_residual, 99.0)), 2.0)
-    _write_gray_vis(outputs_dir / residual_rel, abs_residual, res_vis_scale)
-    _write_gray_vis(outputs_dir / noise_rel, abs_residual, res_vis_scale)
+    _write_gray_vis(outputs_dir / residual_rel, abs_residual, res_vis_scale, orientation)
+    _write_gray_vis(outputs_dir / noise_rel, abs_residual, res_vis_scale, orientation)
 
     # 2. Edge- & saturation-masked sliding-window local noise variance
     # Compute Sobel gradients on a smoothed image so high-variance noise patches are NOT
@@ -225,10 +228,10 @@ def analyze_noise(image_path: Path, analysis_id: str, outputs_dir: Path) -> Fore
 
     # Fill invalid/edge visual cells with baseline median so masked boundaries don't render as fake holes.
     vis_std = np.where(win_valid, local_std, np.float32(median_local_std))
-    _write_color_vis(outputs_dir / variance_rel, vis_std, var_vis_scale, cv2.COLORMAP_VIRIDIS)
+    _write_color_vis(outputs_dir / variance_rel, vis_std, var_vis_scale, cv2.COLORMAP_VIRIDIS, orientation)
     del vis_std
     # Fixed z=6.0 ceiling keeps uniform photos genuinely dark instead of auto-stretching small noise.
-    _write_color_vis(outputs_dir / inconsistency_rel, abs_z, 6.0, cv2.COLORMAP_MAGMA)
+    _write_color_vis(outputs_dir / inconsistency_rel, abs_z, 6.0, cv2.COLORMAP_MAGMA, orientation)
 
     # Identify statistically unusual non-edge regions with practical grey-level separation
     abs_delta = np.abs(local_std - median_local_std)
@@ -250,7 +253,7 @@ def analyze_noise(image_path: Path, analysis_id: str, outputs_dir: Path) -> Fore
     hf_energy_ratio, log_mag = _fft_high_freq_ratio(fft_gray)
     spec_vis = cv2.resize(log_mag, (w, h), interpolation=cv2.INTER_LINEAR) if log_mag.shape != (h, w) else log_mag
     spec_max = max(float(np.percentile(spec_vis, 99.9)), 1.0)
-    _write_color_vis(outputs_dir / frequency_rel, spec_vis, spec_max, cv2.COLORMAP_INFERNO)
+    _write_color_vis(outputs_dir / frequency_rel, spec_vis, spec_max, cv2.COLORMAP_INFERNO, orientation)
 
     # 4x4 regional HF ratios (skip near-flat blocks so sky/walls don't skew variation)
     regional_hf_ratios: list[float] = []
@@ -322,6 +325,20 @@ def analyze_noise(image_path: Path, analysis_id: str, outputs_dir: Path) -> Fore
     else:
         severity = SeverityLevel.info
         interp = "Edge-masked local noise variance and high-frequency distribution appear broadly consistent."
+
+    # Rotate extracted region boxes into display orientation so they match saved maps.
+    if orientation != 1:
+        for reg in flagged_regions:
+            nx1, ny1, nx2, ny2 = orient_bbox(
+                int(reg["x_min"]),
+                int(reg["y_min"]),
+                int(reg["x_max"]),
+                int(reg["y_max"]),
+                w,
+                h,
+                orientation,
+            )
+            reg["x_min"], reg["y_min"], reg["x_max"], reg["y_max"] = nx1, ny1, nx2, ny2
 
     noise_artifacts = {
         "noise": noise_rel,

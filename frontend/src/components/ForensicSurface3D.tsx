@@ -26,28 +26,52 @@ function intensityToColor(t: number): THREE.Color {
   return c;
 }
 
+const DEFAULT_CAM_POS: [number, number, number] = [0, -5.5, 5.2];
+
 export function ForensicSurface3D({ layers }: ForensicSurface3DProps) {
   const containerRef = useRef<HTMLDivElement>(null);
+  const cameraRef = useRef<THREE.PerspectiveCamera | null>(null);
+  const controlsRef = useRef<OrbitControls | null>(null);
+  const geometryRef = useRef<THREE.PlaneGeometry | null>(null);
+  const materialRef = useRef<THREE.MeshStandardMaterial | null>(null);
+  const luminanceRef = useRef<Float32Array | null>(null);
+  const elevationRef = useRef<number>(1.8);
+  const wireframeRef = useRef<boolean>(false);
+
   const [selectedKey, setSelectedKey] = useState<string>(layers[0]?.key ?? "");
   const [elevation, setElevation] = useState<number>(1.8);
   const [wireframe, setWireframe] = useState<boolean>(false);
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [resetTick, setResetTick] = useState<number>(0);
+
+  elevationRef.current = elevation;
+  wireframeRef.current = wireframe;
 
   const activeLayer = layers.find((l) => l.key === selectedKey) ?? layers[0];
 
+  // Build renderer, scene, camera, controls, and mesh once per selected layer URL.
+  // Slider/wireframe updates mutate geometry/material in place (no WebGL teardown).
   useEffect(() => {
     if (!activeLayer || !containerRef.current) return;
     const container = containerRef.current;
+    const height = 380;
     let cancelled = false;
     let animId = 0;
 
     let renderer: THREE.WebGLRenderer | null = null;
-    let scene: THREE.Scene | null = null;
     let controls: OrbitControls | null = null;
     let geometry: THREE.PlaneGeometry | null = null;
     let material: THREE.MeshStandardMaterial | null = null;
+    let camera: THREE.PerspectiveCamera | null = null;
 
+    const onResize = () => {
+      if (!renderer || !camera || !containerRef.current) return;
+      const w = containerRef.current.clientWidth || 640;
+      camera.aspect = w / height;
+      camera.updateProjectionMatrix();
+      renderer.setSize(w, height);
+    };
+
+    window.addEventListener("resize", onResize);
     setLoadError(null);
 
     const img = new Image();
@@ -56,8 +80,6 @@ export function ForensicSurface3D({ layers }: ForensicSurface3DProps) {
       if (cancelled || !containerRef.current) return;
       try {
         const width = container.clientWidth || 640;
-        const height = 380;
-
         const grid = 96;
         const canvas = document.createElement("canvas");
         canvas.width = grid;
@@ -67,12 +89,13 @@ export function ForensicSurface3D({ layers }: ForensicSurface3DProps) {
         ctx.drawImage(img, 0, 0, grid, grid);
         const pixels = ctx.getImageData(0, 0, grid, grid).data;
 
-        scene = new THREE.Scene();
+        const scene = new THREE.Scene();
         scene.background = new THREE.Color("#0b1220");
 
-        const camera = new THREE.PerspectiveCamera(45, width / height, 0.1, 100);
-        camera.position.set(0, -5.5, 5.2);
+        camera = new THREE.PerspectiveCamera(45, width / height, 0.1, 100);
+        camera.position.set(...DEFAULT_CAM_POS);
         camera.lookAt(0, 0, 0);
+        cameraRef.current = camera;
 
         renderer = new THREE.WebGLRenderer({ antialias: true });
         renderer.setSize(width, height);
@@ -83,9 +106,9 @@ export function ForensicSurface3D({ layers }: ForensicSurface3DProps) {
         controls = new OrbitControls(camera, renderer.domElement);
         controls.enableDamping = true;
         controls.dampingFactor = 0.08;
+        controlsRef.current = controls;
 
-        const ambient = new THREE.AmbientLight(0xffffff, 0.85);
-        scene.add(ambient);
+        scene.add(new THREE.AmbientLight(0xffffff, 0.85));
         const dirLight = new THREE.DirectionalLight(0xffffff, 0.9);
         dirLight.position.set(4, -4, 8);
         scene.add(dirLight);
@@ -93,6 +116,7 @@ export function ForensicSurface3D({ layers }: ForensicSurface3DProps) {
         geometry = new THREE.PlaneGeometry(6, 6, grid - 1, grid - 1);
         const pos = geometry.attributes.position;
         const colors = new Float32Array(pos.count * 3);
+        const lumArr = new Float32Array(pos.count);
 
         for (let i = 0; i < pos.count; i++) {
           const ix = i % grid;
@@ -101,25 +125,28 @@ export function ForensicSurface3D({ layers }: ForensicSurface3DProps) {
           const lum =
             (0.299 * pixels[pIdx] + 0.587 * pixels[pIdx + 1] + 0.114 * pixels[pIdx + 2]) / 255;
 
-          pos.setZ(i, lum * elevation);
+          lumArr[i] = lum;
+          pos.setZ(i, lum * elevationRef.current);
           const col = intensityToColor(lum);
           colors[i * 3] = col.r;
           colors[i * 3 + 1] = col.g;
           colors[i * 3 + 2] = col.b;
         }
+        luminanceRef.current = lumArr;
         geometry.setAttribute("color", new THREE.BufferAttribute(colors, 3));
         geometry.computeVertexNormals();
+        geometryRef.current = geometry;
 
         material = new THREE.MeshStandardMaterial({
           vertexColors: true,
-          wireframe,
+          wireframe: wireframeRef.current,
           roughness: 0.45,
           metalness: 0.1,
           side: THREE.DoubleSide,
         });
+        materialRef.current = material;
 
-        const mesh = new THREE.Mesh(geometry, material);
-        scene.add(mesh);
+        scene.add(new THREE.Mesh(geometry, material));
 
         const gridHelper = new THREE.GridHelper(6.5, 12, 0x1e3a8a, 0x1e293b);
         gridHelper.rotation.x = Math.PI / 2;
@@ -130,22 +157,9 @@ export function ForensicSurface3D({ layers }: ForensicSurface3DProps) {
           if (cancelled) return;
           animId = requestAnimationFrame(animate);
           controls?.update();
-          renderer?.render(scene!, camera);
+          renderer?.render(scene, camera!);
         };
         animate();
-
-        const onResize = () => {
-          if (!renderer || !containerRef.current) return;
-          const w = containerRef.current.clientWidth || 640;
-          camera.aspect = w / height;
-          camera.updateProjectionMatrix();
-          renderer.setSize(w, height);
-        };
-        window.addEventListener("resize", onResize);
-
-        return () => {
-          window.removeEventListener("resize", onResize);
-        };
       } catch (err) {
         setLoadError(err instanceof Error ? err.message : "Failed to initialize 3D WebGL viewer.");
       }
@@ -157,13 +171,51 @@ export function ForensicSurface3D({ layers }: ForensicSurface3DProps) {
 
     return () => {
       cancelled = true;
+      window.removeEventListener("resize", onResize);
       if (animId) cancelAnimationFrame(animId);
       controls?.dispose();
       geometry?.dispose();
       material?.dispose();
       renderer?.dispose();
+      cameraRef.current = null;
+      controlsRef.current = null;
+      geometryRef.current = null;
+      materialRef.current = null;
+      luminanceRef.current = null;
     };
-  }, [activeLayer?.url, elevation, wireframe, resetTick]);
+  }, [activeLayer?.url]);
+
+  // Update vertex Z-elevation in place without recreating WebGLRenderer.
+  useEffect(() => {
+    const geom = geometryRef.current;
+    const lumArr = luminanceRef.current;
+    if (!geom || !lumArr) return;
+    const pos = geom.attributes.position;
+    for (let i = 0; i < pos.count; i++) {
+      pos.setZ(i, lumArr[i] * elevation);
+    }
+    pos.needsUpdate = true;
+    geom.computeVertexNormals();
+  }, [elevation]);
+
+  // Toggle wireframe in place without recreating WebGLRenderer.
+  useEffect(() => {
+    if (materialRef.current) {
+      materialRef.current.wireframe = wireframe;
+      materialRef.current.needsUpdate = true;
+    }
+  }, [wireframe]);
+
+  function handleResetCamera() {
+    const cam = cameraRef.current;
+    const ctrl = controlsRef.current;
+    if (cam && ctrl) {
+      cam.position.set(...DEFAULT_CAM_POS);
+      cam.lookAt(0, 0, 0);
+      ctrl.target.set(0, 0, 0);
+      ctrl.update();
+    }
+  }
 
   if (layers.length === 0) return null;
 
@@ -220,7 +272,7 @@ export function ForensicSurface3D({ layers }: ForensicSurface3DProps) {
 
           <button
             type="button"
-            onClick={() => setResetTick((t) => t + 1)}
+            onClick={handleResetCamera}
             className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 font-medium text-slate-700 hover:bg-slate-50"
           >
             <RotateCcw className="h-3.5 w-3.5" /> Reset

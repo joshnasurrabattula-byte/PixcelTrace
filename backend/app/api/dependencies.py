@@ -22,7 +22,7 @@ def get_file_store() -> FileStore:
 
 @lru_cache
 def get_analysis_store() -> AnalysisStore:
-    return AnalysisStore(settings.db_path)
+    return AnalysisStore(settings.db_path, outputs_dir=settings.OUTPUTS_DIR)
 
 
 @lru_cache

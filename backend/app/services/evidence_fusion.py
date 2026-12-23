@@ -311,10 +311,16 @@ class EvidenceFusionEngine:
         )
 
         noise_finding = next((f for f in forensic_findings if f.module == "noise"), None)
+        is_manip_global_real = (
+            manipulation_result.status == "success"
+            and _normalize_label(manipulation_result.prediction) in _REAL_LABELS
+        )
         localized_forensic_evidence: dict[str, Any] = {
             "trufor_global_prediction": manipulation_result.prediction,
             "trufor_global_confidence": manipulation_result.confidence,
-            "trufor_conflict_regions_count": len(self._find_localized_conflict_regions(manipulation_result)),
+            "trufor_conflict_regions_count": (
+                len(self._find_localized_conflict_regions(manipulation_result)) if is_manip_global_real else 0
+            ),
             "trufor_corroboration_regions_count": len(trufor_corroboration_regions),
             "noise_severity": noise_finding.severity.value if noise_finding else None,
             "noise_unusual_regions_count": len((noise_finding.details.get("unusual_regions") or []))

@@ -4,7 +4,7 @@ from app.core.config import Settings
 from app.forensics.hashing import sha256_bytes
 from app.models.schemas import ImageInfo
 from app.storage.file_store import FileStore, StoredImagePaths
-from app.utils.image_validation import validate_image_bytes
+from app.utils.image_validation import get_exif_orientation, oriented_size, validate_image_bytes
 
 
 @dataclass(frozen=True)
@@ -33,13 +33,15 @@ class ImageService:
             color_mode = img.mode
             icc = img.info.get("icc_profile")
             color_profile = f"ICC ({len(icc)} bytes)" if icc else "None"
+            orientation = get_exif_orientation(img)
 
+        display_w, display_h = oriented_size(validated.width, validated.height, orientation)
         info = ImageInfo(
             original_filename=validated.safe_filename,
             stored_format=validated.image_format,
             size_bytes=validated.size_bytes,
-            width=validated.width,
-            height=validated.height,
+            width=display_w,
+            height=display_h,
             color_mode=color_mode,
             color_profile=color_profile,
             sha256=digest,

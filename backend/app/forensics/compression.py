@@ -12,7 +12,8 @@ def analyze_compression(image_path: Path) -> ForensicFinding:
         quant_tables = getattr(img, "quantization", None) or {}
         subsampling = img.info.get("subsampling")
 
-    gray = cv2.imread(str(image_path), cv2.IMREAD_GRAYSCALE)
+    # Ignore EXIF orientation so 8x8 block boundaries are measured on stored JPEG pixels.
+    gray = cv2.imread(str(image_path), cv2.IMREAD_GRAYSCALE | cv2.IMREAD_IGNORE_ORIENTATION)
     if gray is None:
         raise ValueError("OpenCV failed to decode image for compression analysis.")
 

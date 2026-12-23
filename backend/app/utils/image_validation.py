@@ -1,11 +1,104 @@
 import io
 from dataclasses import dataclass
+from pathlib import Path
+import numpy as np
 from PIL import Image, UnidentifiedImageError
 from app.core.exceptions import InvalidImageError, PayloadTooLargeError
 from app.core.security import sanitize_filename
 
 
 _FORMAT_TO_EXT = {"JPEG": ".jpg", "PNG": ".png"}
+EXIF_ORIENTATION_TAG = 274
+
+
+def get_exif_orientation(source: Path | Image.Image) -> int:
+    """Return EXIF Orientation tag (1..8), defaulting to 1 when absent or invalid."""
+    try:
+        if isinstance(source, Image.Image):
+            val = int(source.getexif().get(EXIF_ORIENTATION_TAG, 1))
+        else:
+            with Image.open(source) as im:
+                val = int(im.getexif().get(EXIF_ORIENTATION_TAG, 1))
+        return val if 1 <= val <= 8 else 1
+    except Exception:
+        return 1
+
+
+def oriented_size(width: int, height: int, orientation: int) -> tuple[int, int]:
+    """Return display (width, height) after applying EXIF orientation without modifying pixels."""
+    return (height, width) if orientation in (5, 6, 7, 8) else (width, height)
+
+
+def orient_pil_image(img: Image.Image, orientation: int) -> Image.Image:
+    """Apply the EXIF Orientation transform matching PIL.ImageOps.exif_transpose."""
+    ops = {
+        2: Image.Transpose.FLIP_LEFT_RIGHT,
+        3: Image.Transpose.ROTATE_180,
+        4: Image.Transpose.FLIP_TOP_BOTTOM,
+        5: Image.Transpose.TRANSPOSE,
+        6: Image.Transpose.ROTATE_270,
+        7: Image.Transpose.TRANSVERSE,
+        8: Image.Transpose.ROTATE_90,
+    }
+    op = ops.get(orientation)
+    return img.transpose(op) if op is not None else img
+
+
+def orient_array(arr: np.ndarray, orientation: int) -> np.ndarray:
+    """Apply the EXIF Orientation transform to a 2D (H, W) or 3D (H, W, C) array."""
+    if orientation == 2:
+        return np.fliplr(arr)
+    if orientation == 3:
+        return np.rot90(arr, 2)
+    if orientation == 4:
+        return np.flipud(arr)
+    if orientation == 5:
+        return np.fliplr(np.rot90(arr, 3))
+    if orientation == 6:
+        return np.rot90(arr, 3)  # 90 CW
+    if orientation == 7:
+        return np.fliplr(np.rot90(arr, 1))
+    if orientation == 8:
+        return np.rot90(arr, 1)  # 90 CCW
+    return arr
+
+
+def orient_bbox(
+    x_min: int,
+    y_min: int,
+    x_max: int,
+    y_max: int,
+    raw_w: int,
+    raw_h: int,
+    orientation: int,
+) -> tuple[int, int, int, int]:
+    """Map a half-open [x_min, y_min, x_max, y_max] box from stored pixels to display orientation."""
+    if orientation == 1 or orientation not in range(2, 9):
+        return x_min, y_min, x_max, y_max
+    xs = [x_min, x_max - 1]
+    ys = [y_min, y_max - 1]
+    pts: list[tuple[int, int]] = []
+    for x in xs:
+        for y in ys:
+            if orientation == 2:
+                pts.append((raw_w - 1 - x, y))
+            elif orientation == 3:
+                pts.append((raw_w - 1 - x, raw_h - 1 - y))
+            elif orientation == 4:
+                pts.append((x, raw_h - 1 - y))
+            elif orientation == 5:
+                pts.append((y, x))
+            elif orientation == 6:
+                pts.append((raw_h - 1 - y, x))
+            elif orientation == 7:
+                pts.append((raw_h - 1 - y, raw_w - 1 - x))
+            elif orientation == 8:
+                pts.append((y, raw_w - 1 - x))
+    nx1 = min(p[0] for p in pts)
+    ny1 = min(p[1] for p in pts)
+    nx2 = max(p[0] for p in pts) + 1
+    ny2 = max(p[1] for p in pts) + 1
+    return nx1, ny1, nx2, ny2
 
 
 @dataclass(frozen=True)

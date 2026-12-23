@@ -5,6 +5,7 @@ from typing import Optional
 from sqlalchemy import desc, func, select
 from sqlalchemy.orm import Session, joinedload, sessionmaker
 
+from app.core.security import resolve_safe_path
 from app.models.database import (
     EvidenceFusionRecord,
     ForensicFindingRecord,
@@ -33,10 +34,19 @@ from app.models.schemas import (
 class AnalysisStore:
     """SQLAlchemy-backed persistence for PIXELTRACE investigations."""
 
-    def __init__(self, db_path: Path) -> None:
+    def __init__(self, db_path: Path, outputs_dir: Optional[Path] = None) -> None:
         self.db_path = db_path
+        self.outputs_dir = outputs_dir if outputs_dir is not None else db_path.parent.parent / "outputs"
         self.engine = create_db_engine(db_path)
         self.SessionLocal: sessionmaker[Session] = create_session_factory(self.engine)
+
+    def _artifact_exists(self, rel_path: Optional[str]) -> bool:
+        if not rel_path:
+            return False
+        try:
+            return resolve_safe_path(self.outputs_dir, rel_path).is_file()
+        except Exception:
+            return False
 
     def ping(self) -> bool:
         with self.SessionLocal() as session:
@@ -181,22 +191,25 @@ class AnalysisStore:
                         details=details,
                     )
                 )
-                if f.artifact_path:
-                    artifacts[f.module] = f.artifact_path
+                if self._artifact_exists(f.artifact_path):
+                    artifacts[f.module] = f.artifact_path  # type: ignore[assignment]
                 extra_artifacts = details.get("artifacts")
                 if isinstance(extra_artifacts, dict):
                     for key, rel in extra_artifacts.items():
-                        if isinstance(key, str) and isinstance(rel, str):
+                        if isinstance(key, str) and isinstance(rel, str) and self._artifact_exists(rel):
                             artifacts[key] = rel
 
-            if manip_out.localization_available and manip_out.heatmap_path:
-                artifacts["manipulation_heatmap"] = manip_out.heatmap_path
-            if manip_out.localization_available and manip_out.mask_path:
-                artifacts["manipulation_mask"] = manip_out.mask_path
-            if manip_out.localization_available and manip_out.heatmap_path:
+            if manip_out.localization_available and self._artifact_exists(manip_out.heatmap_path):
+                artifacts["manipulation_heatmap"] = manip_out.heatmap_path  # type: ignore[assignment]
+            if manip_out.localization_available and self._artifact_exists(manip_out.mask_path):
+                artifacts["manipulation_mask"] = manip_out.mask_path  # type: ignore[assignment]
+            if manip_out.localization_available:
                 overlay_rel = f"{inv.analysis_id}/manipulation_overlay.png"
-                artifacts["manipulation_overlay"] = overlay_rel
-                artifacts["manipulation_highlight"] = f"{inv.analysis_id}/manipulation_highlight.png"
+                highlight_rel = f"{inv.analysis_id}/manipulation_highlight.png"
+                if self._artifact_exists(overlay_rel):
+                    artifacts["manipulation_overlay"] = overlay_rel
+                if self._artifact_exists(highlight_rel):
+                    artifacts["manipulation_highlight"] = highlight_rel
 
             fusion_rec = inv.fusion_result
             if fusion_rec is not None:
